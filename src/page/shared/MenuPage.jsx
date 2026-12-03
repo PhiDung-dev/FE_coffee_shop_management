@@ -16,13 +16,21 @@ import {
   Trash2,
   CalendarCheck,
   RotateCcw,
+  Star,
+  Edit3,
+  Send,
+  CheckCircle2,
+  Lock,
 } from 'lucide-react';
+import axiosClient from '../../config/axiosClient';
 import categoryService from '../../service/categoryService';
 import productService from '../../service/productService';
+import ratingService from '../../service/ratingService';
 import useAuth from '../../hook/useAuth';
 
 const CART_STORAGE_KEY = 'cf_menu_selection';
 const QUICK_NOTES = ['Ít đá', 'Ít đường', 'Không đường', 'Nhiều sữa', 'Đá riêng'];
+const RATINGS_PER_PAGE = 3;
 
 const formatPrice = (price) => {
   if (price == null || isNaN(price)) return '0 ₫';
@@ -30,6 +38,557 @@ const formatPrice = (price) => {
     style: 'currency',
     currency: 'VND',
   }).format(Number(price));
+};
+
+const formatDateTime = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  return d.toLocaleString('vi-VN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
+};
+
+const resolveAccountId = (user) => {
+  const fromAuth = user?.accountId ?? user?.id ?? user?.account?.id;
+  if (fromAuth != null && !isNaN(Number(fromAuth))) return Number(fromAuth);
+
+  try {
+    const rawUser = localStorage.getItem('user');
+    if (rawUser) {
+      const parsed = JSON.parse(rawUser);
+      const id = parsed?.accountId ?? parsed?.id ?? parsed?.account?.id;
+      if (id != null && !isNaN(Number(id))) return Number(id);
+    }
+    const rawAccountId = localStorage.getItem('accountId');
+    if (rawAccountId && !isNaN(Number(rawAccountId))) return Number(rawAccountId);
+  } catch {
+    // Bỏ qua lỗi đọc storage
+  }
+  return null;
+};
+
+const StarRow = ({ value = 0, onChange, size = 'sm' }) => {
+  const interactive = typeof onChange === 'function';
+  const iconCls = size === 'lg' ? 'w-5 h-5' : 'w-3.5 h-3.5';
+
+  return (
+    <div className="inline-flex items-center gap-0.5">
+      {[1, 2, 3, 4, 5].map((star) => {
+        const active = star <= Math.round(Number(value) || 0);
+        if (interactive) {
+          return (
+            <button
+              key={star}
+              type="button"
+              onClick={() => onChange(star)}
+              className="p-0.5 cursor-pointer transition-transform hover:scale-110"
+              aria-label={`Đánh giá ${star} sao`}
+            >
+              <Star
+                className={`${iconCls} ${
+                  active ? 'fill-amber-400 text-amber-400' : 'text-stone-300'
+                }`}
+              />
+            </button>
+          );
+        }
+        return (
+          <Star
+            key={star}
+            className={`${iconCls} ${
+              active ? 'fill-amber-400 text-amber-400' : 'text-stone-300'
+            }`}
+          />
+        );
+      })}
+    </div>
+  );
+};
+
+// Component Rating: kiểm tra đã mua hàng (COMPLETED) để mở form đánh giá & hiển thị 3 đánh giá/trang
+const ProductRatingBlock = ({
+  productId,
+  currentAccountId,
+  isAuthenticated,
+  onRatingChange,
+}) => {
+  const [summary, setSummary] = useState({ averageScore: 0, totalRatings: 0 });
+  const [ratings, setRatings] = useState([]);
+  const [ratingPage, setRatingPage] = useState(0);
+  const [ratingPageInfo, setRatingPageInfo] = useState({
+    totalPages: 0,
+    first: true,
+    last: true,
+  });
+
+  const [checkingPurchase, setCheckingPurchase] = useState(false);
+  const [eligibleItems, setEligibleItems] = useState([]);
+  const [totalPurchasedCount, setTotalPurchasedCount] = useState(0);
+  const [selectedOrderItemId, setSelectedOrderItemId] = useState('');
+
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [feedback, setFeedback] = useState({ type: '', text: '' });
+
+  const [score, setScore] = useState(5);
+  const [comment, setComment] = useState('');
+  const [editingId, setEditingId] = useState(null);
+
+  const loadSummary = useCallback(async () => {
+    if (!productId) return;
+    const summaryRes = await ratingService
+      .getProductRatingSummary(productId)
+      .catch(() => null);
+
+    if (summaryRes?.result) {
+      const nextSummary = {
+        averageScore: Number(summaryRes.result.averageScore || 0),
+        totalRatings: Number(summaryRes.result.totalRatings || 0),
+      };
+      setSummary(nextSummary);
+      onRatingChange?.(productId, nextSummary);
+    } else {
+      const emptySummary = { averageScore: 0, totalRatings: 0 };
+      setSummary(emptySummary);
+      onRatingChange?.(productId, emptySummary);
+    }
+  }, [productId, onRatingChange]);
+
+  const loadRatings = useCallback(
+    async (targetPage = ratingPage) => {
+      if (!productId) return;
+      setLoading(true);
+      try {
+        const pageRes = await ratingService
+          .getRatingsByProductId(productId, {
+            page: targetPage,
+            size: RATINGS_PER_PAGE,
+            sortBy: 'createdAt',
+            sortDir: 'desc',
+          })
+          .catch(() => null);
+
+        const pageData = pageRes?.result;
+        const list = pageData?.content;
+        setRatings(Array.isArray(list) ? list : []);
+        setRatingPageInfo({
+          totalPages: pageData?.totalPages ?? 0,
+          first: pageData?.first ?? targetPage === 0,
+          last: pageData?.last ?? true,
+        });
+      } finally {
+        setLoading(false);
+      }
+    },
+    [productId, ratingPage]
+  );
+
+  const checkPurchaseEligibility = useCallback(async () => {
+    if (!productId || !isAuthenticated || !currentAccountId) {
+      setEligibleItems([]);
+      setTotalPurchasedCount(0);
+      setSelectedOrderItemId('');
+      return;
+    }
+
+    setCheckingPurchase(true);
+    try {
+      const [ordersRes, myRatingsRes] = await Promise.all([
+        axiosClient
+          .get('/api/orders', {
+            params: {
+              customerAccountId: currentAccountId,
+              status: 'COMPLETED',
+              page: 0,
+              size: 50,
+            },
+          })
+          .catch(() => null),
+        ratingService
+          .getRatingsByAccountId(currentAccountId, { page: 0, size: 100 })
+          .catch(() => null),
+      ]);
+
+      const rawOrders = ordersRes?.result?.content ?? ordersRes?.result ?? [];
+      const orders = Array.isArray(rawOrders) ? rawOrders : [];
+
+      const matchedItems = [];
+      for (const order of orders) {
+        if (String(order?.status || '').toUpperCase() !== 'COMPLETED') continue;
+        const items = order?.items ?? order?.orderItems ?? [];
+        for (const item of items) {
+          const itemProductId = item?.productId ?? item?.product?.id;
+          if (Number(itemProductId) === Number(productId) && item?.id != null) {
+            matchedItems.push({
+              orderItemId: Number(item.id),
+              orderId: order.id,
+              orderCode: order.orderCode || `#${order.id}`,
+              quantity: item.quantity ?? 1,
+              createdAt: order.createdAt,
+            });
+          }
+        }
+      }
+
+      const rawMyRatings = myRatingsRes?.result?.content ?? myRatingsRes?.result ?? [];
+      const ratedOrderItemIds = new Set(
+        (Array.isArray(rawMyRatings) ? rawMyRatings : [])
+          .map((r) => Number(r.orderItemId))
+          .filter((id) => !isNaN(id))
+      );
+
+      const unrated = matchedItems.filter(
+        (item) => !ratedOrderItemIds.has(item.orderItemId)
+      );
+
+      setTotalPurchasedCount(matchedItems.length);
+      setEligibleItems(unrated);
+      setSelectedOrderItemId(unrated.length > 0 ? String(unrated[0].orderItemId) : '');
+    } finally {
+      setCheckingPurchase(false);
+    }
+  }, [productId, isAuthenticated, currentAccountId]);
+
+  useEffect(() => {
+    setRatingPage(0);
+    setEditingId(null);
+    setScore(5);
+    setComment('');
+    setFeedback({ type: '', text: '' });
+    loadSummary();
+    checkPurchaseEligibility();
+  }, [productId, loadSummary, checkPurchaseEligibility]);
+
+  useEffect(() => {
+    loadRatings(ratingPage);
+  }, [productId, ratingPage, loadRatings]);
+
+  const handleSubmitRating = async (e) => {
+    e.preventDefault();
+    if (!currentAccountId) {
+      setFeedback({ type: 'error', text: 'Vui lòng đăng nhập để đánh giá.' });
+      return;
+    }
+
+    setSubmitting(true);
+    setFeedback({ type: '', text: '' });
+    try {
+      if (editingId) {
+        await ratingService.updateRating(editingId, {
+          score: Number(score),
+          comment: comment.trim() || null,
+        });
+        setFeedback({ type: 'success', text: 'Đã cập nhật đánh giá của bạn.' });
+        setEditingId(null);
+        setScore(5);
+        setComment('');
+        await Promise.all([loadSummary(), loadRatings(ratingPage)]);
+      } else {
+        if (!selectedOrderItemId) {
+          setFeedback({
+            type: 'error',
+            text: 'Bạn chưa có đơn hàng hoàn tất khả dụng để đánh giá món này.',
+          });
+          return;
+        }
+
+        await ratingService.createRating({
+          orderItemId: Number(selectedOrderItemId),
+          accountId: Number(currentAccountId),
+          score: Number(score),
+          comment: comment.trim() || null,
+        });
+
+        setFeedback({ type: 'success', text: 'Cảm ơn bạn đã gửi đánh giá món!' });
+        setScore(5);
+        setComment('');
+        setRatingPage(0);
+        await Promise.all([
+          loadSummary(),
+          loadRatings(0),
+          checkPurchaseEligibility(),
+        ]);
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Không thể lưu đánh giá.',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleStartEdit = (item) => {
+    setEditingId(item.id);
+    setScore(Number(item.score) || 5);
+    setComment(item.comment || '');
+    setFeedback({ type: '', text: '' });
+  };
+
+  const handleDeleteRating = async (id) => {
+    setSubmitting(true);
+    setFeedback({ type: '', text: '' });
+    try {
+      await ratingService.deleteRating(id);
+      if (editingId === id) {
+        setEditingId(null);
+        setScore(5);
+        setComment('');
+      }
+      setFeedback({ type: 'success', text: 'Đã xóa đánh giá.' });
+      await Promise.all([loadSummary(), checkPurchaseEligibility()]);
+      if (ratings.length === 1 && ratingPage > 0) {
+        setRatingPage((p) => p - 1);
+      } else {
+        await loadRatings(ratingPage);
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Không thể xóa đánh giá.',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const canPostNew =
+    isAuthenticated && currentAccountId && eligibleItems.length > 0;
+
+  return (
+    <div className="pt-5 border-t border-stone-200 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <h4 className="text-base font-extrabold text-stone-800">
+            Đánh giá từ khách hàng
+          </h4>
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-amber-50 border border-amber-200/80">
+            <span className="text-sm font-extrabold text-amber-800">
+              {summary.averageScore.toFixed(1)}
+            </span>
+            <StarRow value={summary.averageScore} />
+            <span className="text-xs text-stone-600">
+              ({summary.totalRatings} lượt)
+            </span>
+          </div>
+        </div>
+
+        {ratingPageInfo.totalPages > 1 && (
+          <div className="inline-flex items-center gap-1.5">
+            <span className="text-xs font-semibold text-stone-500 mr-1">
+              Trang {ratingPage + 1}/{ratingPageInfo.totalPages}
+            </span>
+            <button
+              type="button"
+              disabled={ratingPageInfo.first || loading}
+              onClick={() => setRatingPage((p) => Math.max(0, p - 1))}
+              className="p-1.5 rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-amber-50 hover:border-amber-300 disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
+              aria-label="3 đánh giá trước"
+              title="3 đánh giá trước"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              disabled={ratingPageInfo.last || loading}
+              onClick={() => setRatingPage((p) => p + 1)}
+              className="p-1.5 rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-amber-50 hover:border-amber-300 disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
+              aria-label="3 đánh giá tiếp theo"
+              title="3 đánh giá tiếp theo"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+      </div>
+
+      {feedback.text && (
+        <div
+          className={`px-3.5 py-2.5 rounded-xl text-xs font-medium border ${
+            feedback.type === 'error'
+              ? 'bg-red-50 border-red-200 text-red-700'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {checkingPurchase ? (
+        <div className="h-14 rounded-xl bg-stone-100 animate-pulse" />
+      ) : editingId || canPostNew ? (
+        <form
+          onSubmit={handleSubmitRating}
+          className="p-4 rounded-2xl bg-amber-50/50 border border-amber-200/80 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>
+                {editingId
+                  ? 'Chỉnh sửa đánh giá của bạn'
+                  : 'Bạn đã mua món này • Viết đánh giá'}
+              </span>
+            </div>
+            <StarRow value={score} onChange={setScore} size="lg" />
+          </div>
+
+          {!editingId && eligibleItems.length > 1 && (
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-medium text-stone-600 shrink-0">
+                Chọn đơn hàng:
+              </label>
+              <select
+                value={selectedOrderItemId}
+                onChange={(e) => setSelectedOrderItemId(e.target.value)}
+                className="flex-1 px-2.5 py-1.5 rounded-lg border border-stone-300 bg-white text-xs text-stone-700 focus:outline-none focus:ring-2 focus:ring-amber-600"
+              >
+                {eligibleItems.map((item) => (
+                  <option key={item.orderItemId} value={item.orderItemId}>
+                    Đơn {item.orderCode} (SL: {item.quantity})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <textarea
+            rows={2}
+            value={comment}
+            onChange={(e) => setComment(e.target.value)}
+            placeholder="Chia sẻ cảm nhận của bạn về hương vị, độ ngọt, chất lượng món..."
+            className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-amber-600"
+          />
+
+          <div className="flex items-center justify-between gap-2">
+            {!editingId && eligibleItems[0] && (
+              <span className="text-[11px] text-stone-500">
+                Áp dụng cho đơn <strong>{eligibleItems[0].orderCode}</strong>
+              </span>
+            )}
+            <div className="flex items-center gap-2 ml-auto">
+              {editingId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingId(null);
+                    setScore(5);
+                    setComment('');
+                  }}
+                  className="px-3.5 py-1.5 rounded-xl border border-stone-300 bg-white text-xs font-semibold text-stone-700 cursor-pointer"
+                >
+                  Hủy
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={submitting}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:bg-stone-300 text-white text-xs font-bold cursor-pointer shadow-2xs"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>
+                  {submitting
+                    ? 'Đang gửi...'
+                    : editingId
+                    ? 'Cập nhật đánh giá'
+                    : 'Gửi đánh giá'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </form>
+      ) : !isAuthenticated ? (
+        <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-stone-50 border border-stone-200/80 text-xs text-stone-600">
+          <Lock className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+          <span>Đăng nhập và hoàn tất đơn hàng có món này để gửi đánh giá.</span>
+        </div>
+      ) : totalPurchasedCount > 0 ? (
+        <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200/80 text-xs text-emerald-800">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          <span>
+            Bạn đã đánh giá tất cả đơn hàng hoàn tất của món này. Mua đơn mới để tiếp tục đánh giá nhé!
+          </span>
+        </div>
+      ) : (
+        <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-stone-50 border border-stone-200/80 text-xs text-stone-500">
+          <ShoppingBag className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+          <span>Bạn cần mua và nhận hàng thành công món này để viết đánh giá.</span>
+        </div>
+      )}
+
+      {loading ? (
+        <div className="space-y-2.5">
+          {[...Array(RATINGS_PER_PAGE)].map((_, i) => (
+            <div key={i} className="h-14 rounded-xl bg-stone-100 animate-pulse" />
+          ))}
+        </div>
+      ) : ratings.length === 0 ? (
+        <p className="text-xs text-stone-400 text-center py-4 bg-stone-50/60 rounded-xl border border-dashed border-stone-200">
+          Chưa có đánh giá nào cho món này. Hãy là người đầu tiên trải nghiệm và nhận xét!
+        </p>
+      ) : (
+        <div className="divide-y divide-stone-100 rounded-2xl border border-stone-200/80 bg-stone-50/40 px-4 py-1">
+          {ratings.map((item) => {
+            const isOwner =
+              currentAccountId != null &&
+              Number(item.accountId) === Number(currentAccountId);
+
+            return (
+              <div key={item.id} className="py-3 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-xs font-bold text-stone-800 truncate">
+                      {item.accountEmail || `Khách hàng #${item.accountId}`}
+                    </span>
+                    <StarRow value={item.score} />
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {item.createdAt && (
+                      <span className="text-[11px] text-stone-400">
+                        {formatDateTime(item.createdAt)}
+                      </span>
+                    )}
+                    {isOwner && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleStartEdit(item)}
+                          className="p-1 rounded-lg text-stone-500 hover:text-amber-800 hover:bg-amber-50 cursor-pointer"
+                          title="Sửa đánh giá"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => handleDeleteRating(item.id)}
+                          className="p-1 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                          title="Xóa đánh giá"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {item.comment && (
+                  <p className="text-xs text-stone-600 leading-relaxed">{item.comment}</p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 };
 
 const SafeImage = ({ src, alt, className, fallbackClassName, iconClassName = 'w-12 h-12' }) => {
@@ -73,7 +632,8 @@ const loadInitialCart = () => {
 };
 
 const MenuPage = () => {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, user } = useAuth();
+  const currentAccountId = resolveAccountId(user);
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -87,6 +647,7 @@ const MenuPage = () => {
 
   // Sản phẩm & bộ lọc (GET /api/products)
   const [products, setProducts] = useState([]);
+  const [ratingSummaries, setRatingSummaries] = useState({});
   const [keywordInput, setKeywordInput] = useState('');
   const [keyword, setKeyword] = useState('');
   const [onlyAvailable, setOnlyAvailable] = useState(false);
@@ -102,7 +663,7 @@ const MenuPage = () => {
   const [loadingProducts, setLoadingProducts] = useState(true);
   const [error, setError] = useState('');
 
-  // Modal chi tiết & tùy chỉnh món
+  // Modal chi tiết & tùy chỉnh món (kèm component Rating)
   const [selectedProduct, setSelectedProduct] = useState(null);
   const [modalQty, setModalQty] = useState(1);
   const [modalNote, setModalNote] = useState('');
@@ -110,6 +671,16 @@ const MenuPage = () => {
   // Khay chọn món (giỏ tạm tính)
   const [cartItems, setCartItems] = useState(loadInitialCart);
   const [isCartOpen, setIsCartOpen] = useState(false);
+
+  const handleProductRatingSummaryChange = useCallback((productId, nextSummary) => {
+    setRatingSummaries((prev) => ({
+      ...prev,
+      [productId]: {
+        averageScore: Number(nextSummary?.averageScore || 0),
+        totalRatings: Number(nextSummary?.totalRatings || 0),
+      },
+    }));
+  }, []);
 
   useEffect(() => {
     try {
@@ -138,7 +709,7 @@ const MenuPage = () => {
     fetchCategories();
   }, []);
 
-  // 2. Lấy danh sách sản phẩm phân trang & lọc
+  // 2. Lấy danh sách sản phẩm phân trang & lọc + summary sao cho từng món
   const fetchProducts = useCallback(async () => {
     setLoadingProducts(true);
     setError('');
@@ -158,14 +729,35 @@ const MenuPage = () => {
     try {
       const res = await productService.getAllProducts(params);
       const pageData = res?.result;
+      const list = Array.isArray(pageData?.content) ? pageData.content : [];
 
-      setProducts(Array.isArray(pageData?.content) ? pageData.content : []);
+      setProducts(list);
       setPageInfo({
         totalPages: pageData?.totalPages ?? 0,
         totalElements: pageData?.totalElements ?? 0,
         first: pageData?.first ?? true,
         last: pageData?.last ?? true,
       });
+
+      if (list.length > 0) {
+        const entries = await Promise.all(
+          list.map(async (prod) => {
+            const summaryRes = await ratingService
+              .getProductRatingSummary(prod.id)
+              .catch(() => null);
+            return [
+              prod.id,
+              {
+                averageScore: Number(summaryRes?.result?.averageScore || 0),
+                totalRatings: Number(summaryRes?.result?.totalRatings || 0),
+              },
+            ];
+          })
+        );
+        setRatingSummaries(Object.fromEntries(entries));
+      } else {
+        setRatingSummaries({});
+      }
     } catch (err) {
       setError(err?.message || 'Không thể tải danh sách thực đơn.');
     } finally {
@@ -317,7 +909,7 @@ const MenuPage = () => {
             Khám phá đồ uống & bánh ngọt
           </h1>
           <p className="text-sm text-stone-300 max-w-2xl">
-            Lọc nhanh theo nhóm món, tùy chỉnh ghi chú pha chế và lưu danh sách món yêu thích
+            Lọc nhanh theo nhóm món, bấm vào món để xem đánh giá và tùy chỉnh ghi chú pha chế
           </p>
         </div>
 
@@ -501,6 +1093,10 @@ const MenuPage = () => {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
           {products.map((product) => {
             const available = Boolean(product.isAvailable);
+            const prodSummary = ratingSummaries[product.id] ?? {
+              averageScore: 0,
+              totalRatings: 0,
+            };
 
             return (
               <div
@@ -543,7 +1139,24 @@ const MenuPage = () => {
                     {product.name}
                   </h3>
 
-                  <p className="text-xs text-stone-500 mt-1 line-clamp-2 flex-1 leading-relaxed">
+                  {/* Số sao trung bình & tổng lượt đánh giá trên component sản phẩm */}
+                  <div className="mt-1.5 flex items-center gap-1.5">
+                    {prodSummary.totalRatings > 0 ? (
+                      <>
+                        <StarRow value={prodSummary.averageScore} />
+                        <span className="text-xs font-bold text-amber-800">
+                          {prodSummary.averageScore.toFixed(1)}
+                        </span>
+                        <span className="text-[11px] text-stone-500">
+                          ({prodSummary.totalRatings})
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-[11px] text-stone-400">Chưa có đánh giá</span>
+                    )}
+                  </div>
+
+                  <p className="text-xs text-stone-500 mt-1.5 line-clamp-2 flex-1 leading-relaxed">
                     {product.description || 'Thức uống pha chế tươi mới mỗi ngày tại CoffeeHouse.'}
                   </p>
 
@@ -648,143 +1261,172 @@ const MenuPage = () => {
         </div>
       )}
 
-      {/* Modal chi tiết & tùy chỉnh món */}
+      {/* Modal chi tiết sản phẩm cỡ lớn (2 cột: thông tin món + đặt món & đánh giá) */}
       {selectedProduct && (
         <div
           onClick={() => setSelectedProduct(null)}
-          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4 sm:p-6"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="bg-white rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl border border-stone-200"
+            className="relative bg-white rounded-3xl max-w-4xl w-full max-h-[92vh] overflow-y-auto shadow-2xl border border-stone-200"
           >
-            <div className="relative h-60 bg-stone-100">
-              <SafeImage
-                src={selectedProduct.imageUrl}
-                alt={selectedProduct.name}
-                className="w-full h-full object-cover"
-                iconClassName="w-16 h-16"
-              />
+            <button
+              type="button"
+              onClick={() => setSelectedProduct(null)}
+              className="absolute top-4 right-4 z-10 p-2 rounded-full bg-stone-900/70 text-white hover:bg-stone-900 transition-colors cursor-pointer"
+              aria-label="Đóng"
+            >
+              <X className="w-4 h-4" />
+            </button>
 
-              <button
-                type="button"
-                onClick={() => setSelectedProduct(null)}
-                className="absolute top-3 right-3 p-2 rounded-full bg-black/55 text-white hover:bg-black/75 transition-colors cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-6 space-y-4">
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  {selectedProduct.categoryName && (
-                    <span className="text-xs font-bold uppercase tracking-wider text-amber-700">
-                      {selectedProduct.categoryName}
-                    </span>
-                  )}
-                  <h3 className="text-xl font-bold text-stone-800">{selectedProduct.name}</h3>
-                  <p className="text-lg font-extrabold text-amber-800 mt-1">
-                    {formatPrice(selectedProduct.basePrice)}
-                  </p>
+            <div className="grid grid-cols-1 lg:grid-cols-12">
+              {/* Cột trái: Ảnh lớn & thông tin chi tiết món */}
+              <div className="lg:col-span-5 bg-stone-50/70 border-b lg:border-b-0 lg:border-r border-stone-200 flex flex-col">
+                <div className="relative h-64 sm:h-72 lg:h-80 bg-stone-100 shrink-0">
+                  <SafeImage
+                    src={selectedProduct.imageUrl}
+                    alt={selectedProduct.name}
+                    className="w-full h-full object-cover"
+                    iconClassName="w-20 h-20"
+                  />
+                  <span
+                    className={`absolute top-4 left-4 px-3 py-1 rounded-full text-xs font-bold shadow-xs ${
+                      selectedProduct.isAvailable
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-stone-900/85 text-stone-200'
+                    }`}
+                  >
+                    {selectedProduct.isAvailable ? 'Đang phục vụ' : 'Tạm hết hàng'}
+                  </span>
                 </div>
 
-                <span
-                  className={`px-3 py-1 rounded-full text-xs font-semibold shrink-0 ${
-                    selectedProduct.isAvailable
-                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                      : 'bg-stone-100 text-stone-600'
-                  }`}
-                >
-                  {selectedProduct.isAvailable ? 'Đang phục vụ' : 'Tạm hết hàng'}
-                </span>
+                <div className="p-6 flex-1 flex flex-col justify-between space-y-4">
+                  <div className="space-y-2">
+                    {selectedProduct.categoryName && (
+                      <span className="inline-block text-xs font-bold uppercase tracking-wider text-amber-700 bg-amber-100/70 px-2.5 py-0.5 rounded-lg">
+                        {selectedProduct.categoryName}
+                      </span>
+                    )}
+                    <h3 className="text-2xl font-extrabold text-stone-900 leading-snug">
+                      {selectedProduct.name}
+                    </h3>
+                    <p className="text-2xl font-extrabold text-amber-800">
+                      {formatPrice(selectedProduct.basePrice)}
+                    </p>
+                    <p className="text-sm text-stone-600 leading-relaxed pt-1">
+                      {selectedProduct.description ||
+                        'Thức uống được pha chế từ nguyên liệu chọn lọc mỗi ngày tại CoffeeHouse.'}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleAskAi(
+                        `Tư vấn giúp mình về món "${selectedProduct.name}" (${formatPrice(
+                          selectedProduct.basePrice
+                        )}) của quán nhé!`
+                      )
+                    }
+                    className="w-full py-2.5 px-4 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs font-bold transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Sparkles className="w-4 h-4 text-amber-700" />
+                    <span>Nhờ AI Barista tư vấn món này</span>
+                  </button>
+                </div>
               </div>
 
-              <p className="text-sm text-stone-600 leading-relaxed">
-                {selectedProduct.description ||
-                  'Thức uống được pha chế từ nguyên liệu chọn lọc mỗi ngày tại CoffeeHouse.'}
-              </p>
-
-              {/* Ghi chú pha chế */}
-              <div className="space-y-2 pt-1">
-                <label className="block text-xs font-bold uppercase tracking-wider text-stone-500">
-                  Ghi chú pha chế (tùy chọn)
-                </label>
-                <div className="flex flex-wrap gap-1.5">
-                  {QUICK_NOTES.map((noteItem) => {
-                    const active = modalNote.includes(noteItem);
-                    return (
-                      <button
-                        key={noteItem}
-                        type="button"
-                        onClick={() =>
-                          setModalNote((prev) =>
-                            prev.includes(noteItem)
-                              ? prev
-                                  .split(', ')
-                                  .filter((n) => n !== noteItem)
-                                  .join(', ')
-                              : prev
+              {/* Cột phải: Tùy chỉnh đặt món & Khu vực đánh giá */}
+              <div className="lg:col-span-7 p-6 sm:p-7 space-y-5">
+                <div className="space-y-2.5">
+                  <label className="block text-xs font-bold uppercase tracking-wider text-stone-500">
+                    Ghi chú pha chế (tùy chọn)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {QUICK_NOTES.map((noteItem) => {
+                      const active = modalNote.includes(noteItem);
+                      return (
+                        <button
+                          key={noteItem}
+                          type="button"
+                          onClick={() =>
+                            setModalNote((prev) =>
+                              prev.includes(noteItem)
+                                ? prev
+                                    .split(', ')
+                                    .filter((n) => n !== noteItem)
+                                    .join(', ')
+                                : prev
                                 ? `${prev}, ${noteItem}`
                                 : noteItem
-                          )
-                        }
-                        className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-amber-50 border-amber-400 text-amber-900'
-                            : 'bg-stone-50 border-stone-200 text-stone-600 hover:border-stone-300'
-                        }`}
-                      >
-                        {noteItem}
-                      </button>
-                    );
-                  })}
+                            )
+                          }
+                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-amber-50 border-amber-400 text-amber-900'
+                              : 'bg-stone-50 border-stone-200 text-stone-600 hover:border-stone-300'
+                          }`}
+                        >
+                          {noteItem}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <input
+                    type="text"
+                    value={modalNote}
+                    onChange={(e) => setModalNote(e.target.value)}
+                    placeholder="Nhập thêm yêu cầu riêng (ví dụ: 50% đường, mang về...)"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600 focus:border-transparent"
+                  />
                 </div>
 
-                <input
-                  type="text"
-                  value={modalNote}
-                  onChange={(e) => setModalNote(e.target.value)}
-                  placeholder="Nhập thêm yêu cầu riêng (ví dụ: 50% đường, mang về...)"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600 focus:border-transparent"
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="inline-flex items-center rounded-xl border border-stone-300 bg-stone-50">
+                    <button
+                      type="button"
+                      onClick={() => setModalQty((q) => Math.max(1, q - 1))}
+                      className="p-3 text-stone-600 hover:text-stone-900 cursor-pointer"
+                    >
+                      <Minus className="w-4 h-4" />
+                    </button>
+                    <span className="px-4 text-sm font-extrabold text-stone-800">
+                      {modalQty}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setModalQty((q) => q + 1)}
+                      className="p-3 text-stone-600 hover:text-stone-900 cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!selectedProduct.isAvailable}
+                    onClick={() => {
+                      addToCart(selectedProduct, modalQty, modalNote);
+                      setSelectedProduct(null);
+                    }}
+                    className="flex-1 py-3 px-5 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:bg-stone-300 text-white text-sm font-bold transition-colors cursor-pointer disabled:cursor-not-allowed shadow-sm"
+                  >
+                    {selectedProduct.isAvailable
+                      ? `Thêm vào khay • ${formatPrice(
+                          (Number(selectedProduct.basePrice) || 0) * modalQty
+                        )}`
+                      : 'Món tạm hết hàng'}
+                  </button>
+                </div>
+
+                <ProductRatingBlock
+                  productId={selectedProduct.id}
+                  currentAccountId={currentAccountId}
+                  isAuthenticated={isAuthenticated}
+                  onRatingChange={handleProductRatingSummaryChange}
                 />
-              </div>
-
-              {/* Số lượng & Nút thêm */}
-              <div className="pt-2 flex flex-wrap items-center gap-3">
-                <div className="inline-flex items-center rounded-xl border border-stone-300 bg-stone-50">
-                  <button
-                    type="button"
-                    onClick={() => setModalQty((q) => Math.max(1, q - 1))}
-                    className="p-2.5 text-stone-600 hover:text-stone-900 cursor-pointer"
-                  >
-                    <Minus className="w-4 h-4" />
-                  </button>
-                  <span className="px-3 text-sm font-bold text-stone-800">{modalQty}</span>
-                  <button
-                    type="button"
-                    onClick={() => setModalQty((q) => q + 1)}
-                    className="p-2.5 text-stone-600 hover:text-stone-900 cursor-pointer"
-                  >
-                    <Plus className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={!selectedProduct.isAvailable}
-                  onClick={() => {
-                    addToCart(selectedProduct, modalQty, modalNote);
-                    setSelectedProduct(null);
-                  }}
-                  className="flex-1 py-2.5 px-4 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:bg-stone-300 text-white text-sm font-bold transition-colors cursor-pointer disabled:cursor-not-allowed shadow-2xs"
-                >
-                  {selectedProduct.isAvailable
-                    ? `Thêm vào khay • ${formatPrice(
-                        (Number(selectedProduct.basePrice) || 0) * modalQty
-                      )}`
-                    : 'Món tạm hết hàng'}
-                </button>
               </div>
             </div>
           </div>
@@ -901,7 +1543,6 @@ const MenuPage = () => {
                   </span>
                 </div>
 
-                {/* 2 nút Đặt chính: Đặt bàn & Đặt giao hàng (nhập địa chỉ) */}
                 <div className="grid grid-cols-2 gap-2.5 pt-1">
                   <button
                     type="button"

@@ -13,9 +13,11 @@ import {
   Award,
   Flame,
   TrendingUp,
+  Star,
 } from 'lucide-react';
 import categoryService from '../../service/categoryService';
 import productService from '../../service/productService';
+import ratingService from '../../service/ratingService';
 import useAuth from '../../hook/useAuth';
 
 const MAX_TOP_ITEMS = 4;
@@ -59,6 +61,44 @@ const sortBestSelling = (items, fallbackOrderField) => {
   return arr;
 };
 
+const RatingBadge = ({ summary, variant = 'light' }) => {
+  const avg = Number(summary?.averageScore || 0);
+  const total = Number(summary?.totalRatings || 0);
+  const isDark = variant === 'dark';
+
+  if (total <= 0) {
+    return (
+      <span
+        className={`text-[11px] ${
+          isDark ? 'text-stone-400' : 'text-stone-400'
+        }`}
+      >
+        Chưa có đánh giá
+      </span>
+    );
+  }
+
+  return (
+    <span className="inline-flex items-center gap-1 text-xs">
+      <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400 shrink-0" />
+      <span
+        className={`font-extrabold ${
+          isDark ? 'text-amber-300' : 'text-amber-800'
+        }`}
+      >
+        {avg.toFixed(1)}
+      </span>
+      <span
+        className={`text-[11px] ${
+          isDark ? 'text-stone-300' : 'text-stone-500'
+        }`}
+      >
+        ({total})
+      </span>
+    </span>
+  );
+};
+
 const SafeImage = ({ src, alt, className, fallbackClassName, iconClassName = 'w-12 h-12' }) => {
   const [hasError, setHasError] = useState(false);
 
@@ -93,8 +133,9 @@ const HomePage = () => {
   const [topCategories, setTopCategories] = useState([]);
   const [loadingCategories, setLoadingCategories] = useState(true);
 
-  // Tối đa 4 sản phẩm bán chạy
+  // Tối đa 4 sản phẩm bán chạy & số sao đánh giá theo productId
   const [topProducts, setTopProducts] = useState([]);
+  const [ratingSummaries, setRatingSummaries] = useState({});
   const [loadingProducts, setLoadingProducts] = useState(true);
 
   const [error, setError] = useState('');
@@ -133,6 +174,26 @@ const HomePage = () => {
           MAX_TOP_ITEMS
         );
         setTopProducts(bestProducts);
+
+        if (bestProducts.length > 0) {
+          const entries = await Promise.all(
+            bestProducts.map(async (prod) => {
+              const summaryRes = await ratingService
+                .getProductRatingSummary(prod.id)
+                .catch(() => null);
+              return [
+                prod.id,
+                {
+                  averageScore: Number(summaryRes?.result?.averageScore || 0),
+                  totalRatings: Number(summaryRes?.result?.totalRatings || 0),
+                },
+              ];
+            })
+          );
+          setRatingSummaries(Object.fromEntries(entries));
+        } else {
+          setRatingSummaries({});
+        }
       } catch (err) {
         setError(err?.message || 'Không thể tải dữ liệu trang chủ từ máy chủ.');
       } finally {
@@ -225,7 +286,7 @@ const HomePage = () => {
 
           {/* Thẻ nổi bật bên phải Hero */}
           <div className="lg:col-span-5">
-            <div className="rounded-2xl bg-white/8 backdrop-blur-md border border-white/12 p-5 space-y-4">
+            <div className="rounded-2xl bg-white/20 backdrop-blur-md border border-white/12 p-5 space-y-4">
               <div className="flex items-center justify-between text-xs">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-amber-300">
                   <TrendingUp className="w-4 h-4" />
@@ -256,6 +317,12 @@ const HomePage = () => {
                     <h2 className="text-base font-bold text-white truncate mt-0.5">
                       {heroHighlightProduct.name}
                     </h2>
+                    <div className="mt-1">
+                      <RatingBadge
+                        summary={ratingSummaries[heroHighlightProduct.id]}
+                        variant="dark"
+                      />
+                    </div>
                     <p className="text-xs text-stone-400 line-clamp-1 mt-0.5">
                       {heroHighlightProduct.description || 'Hương vị được khách chọn nhiều nhất'}
                     </p>
@@ -508,6 +575,10 @@ const HomePage = () => {
                     {product.name}
                   </h3>
 
+                  <div className="mt-1">
+                    <RatingBadge summary={ratingSummaries[product.id]} />
+                  </div>
+
                   <p className="text-xs text-stone-500 mt-1 line-clamp-2 flex-1 leading-relaxed">
                     {product.description || 'Thức uống pha chế tươi mới mỗi ngày tại CoffeeHouse.'}
                   </p>
@@ -623,6 +694,9 @@ const HomePage = () => {
                     </span>
                   )}
                   <h3 className="text-xl font-bold text-stone-800">{selectedProduct.name}</h3>
+                  <div className="mt-1">
+                    <RatingBadge summary={ratingSummaries[selectedProduct.id]} />
+                  </div>
                   <p className="text-lg font-extrabold text-amber-800 mt-1">
                     {formatPrice(selectedProduct.basePrice)}
                   </p>
